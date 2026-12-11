@@ -312,7 +312,10 @@ def _run_job(job_id: str) -> None:
         "sandbox_invocations": fcs.sandbox_invocations(response),
         "cost": ({"total": cost[0], "currency": cost[1]} if cost else None),
     }
-    filename = re.sub(r"[^\w.-]+", "-", (ticker or "chart") + "_" + label).strip("-")[:64] or "chart"
+    # ASCII only: the name goes into Content-Disposition, and a header value
+    # must encode as latin-1 (a Unicode-aware \w would let e.g. Cyrillic or CJK
+    # letters from the model's label through and the download would 500).
+    filename = re.sub(r"[^A-Za-z0-9_.-]+", "-", (ticker or "chart") + "_" + label).strip("-_")[:64] or "chart"
     _set(job_id, csv=csv_text, png=png_bytes, filename=filename,
          response=response, result=result)
     _push(job_id, {"kind": "chart", "result": result})
