@@ -179,6 +179,23 @@ def _request(
             return err.code, {"error": {"message": err.reason}}
 
 
+class _StripAuthOnCrossOrigin(urllib.request.HTTPRedirectHandler):
+    """Drop ``Authorization`` when a redirect leaves the current origin.
+
+    urllib copies the request headers onto the redirected request, so without
+    this a 3xx to another origin would hand the bearer key to that origin. The
+    check runs on every hop and a dropped header is never added back.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            old, nxt = urlsplit(req.full_url), urlsplit(new.full_url)
+            if (old.scheme, old.netloc) != (nxt.scheme, nxt.netloc):
+                new.remove_header("Authorization")
+        return new
+
+
 def _download(base_url: str, key: str, url_or_path: str, timeout: int = 120) -> bytes:
     """GET a file's raw bytes from an absolute URL or a base-relative path.
 
@@ -186,7 +203,8 @@ def _download(base_url: str, key: str, url_or_path: str, timeout: int = 120) -> 
     (scheme and host) as the configured ``base_url`` -- the same origin every
     other request in this module already sends the key to. Other origins
     (e.g. pre-signed artifact URLs, or an http:// URL for an https base) are
-    fetched without credentials.
+    fetched without credentials, including when they are reached through a
+    redirect.
     """
     url = url_or_path if url_or_path.startswith("http") else base_url + url_or_path
     target, api = urlsplit(url), urlsplit(base_url)
@@ -194,7 +212,8 @@ def _download(base_url: str, key: str, url_or_path: str, timeout: int = 120) -> 
     if target.scheme == api.scheme and target.netloc == api.netloc:
         headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(_StripAuthOnCrossOrigin)
+    with opener.open(req, timeout=timeout) as resp:
         return resp.read()
 
 
