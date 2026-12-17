@@ -179,6 +179,27 @@ def _request(
             return err.code, {"error": {"message": err.reason}}
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> Optional[Tuple[str, str, Optional[int]]]:
+    """Return ``(scheme, host, port)`` with the host lower-cased and a missing
+    port filled in from the scheme, so ``https://Host`` and ``https://host:443``
+    compare equal. ``None`` (never equal to an origin) when the URL has
+    userinfo, no host, or a port that does not parse.
+    """
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname or "@" in parts.netloc:
+        return None
+    if port is None:
+        port = _DEFAULT_PORTS.get(parts.scheme)
+    return parts.scheme, parts.hostname, port
+
+
 class _StripAuthOnCrossOrigin(urllib.request.HTTPRedirectHandler):
     """Drop ``Authorization`` when a redirect leaves the current origin.
 
@@ -190,8 +211,8 @@ class _StripAuthOnCrossOrigin(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None:
-            old, nxt = urlsplit(req.full_url), urlsplit(new.full_url)
-            if (old.scheme, old.netloc) != (nxt.scheme, nxt.netloc):
+            old = _origin(req.full_url)
+            if old is None or old != _origin(new.full_url):
                 new.remove_header("Authorization")
         return new
 

@@ -5,6 +5,8 @@
 configured base URL. These tests drive it against two real HTTP servers on
 the loopback interface (a different port is a different origin) so that
 redirects are followed by urllib itself rather than by a stubbed ``urlopen``.
+Origins a loopback server cannot stand in for (default ports, DNS host names,
+https) are checked by calling the redirect handler directly.
 
 Standard library only, no API calls. Run from the repo root (``-B`` keeps
 ``__pycache__`` out of the working tree):
@@ -16,6 +18,7 @@ import http.server
 import sys
 import threading
 import unittest
+import urllib.request
 from pathlib import Path
 
 EXAMPLE_DIR = (
@@ -86,6 +89,15 @@ class DownloadRedirectTest(unittest.TestCase):
         self.assertEqual(body, BODY)
         self.assertEqual(self.api.seen, [("/old", BEARER), ("/new", BEARER)])
 
+    def test_equivalent_origin_redirect_keeps_key(self):
+        # Same origin, netloc spelled differently (leading zero in the port).
+        self.api.redirects["/old"] = f"http://{HOST}:0{self.api.server_port}/new"
+
+        body = fcs._download(self.api_url, DUMMY_KEY, "/old", timeout=10)
+
+        self.assertEqual(body, BODY)
+        self.assertEqual(self.api.seen, [("/old", BEARER), ("/new", BEARER)])
+
     def test_key_is_not_restored_when_redirected_back(self):
         self.api.redirects["/start"] = self.other_url + "/bounce"
         self.other.redirects["/bounce"] = self.api_url + "/final"
@@ -104,6 +116,39 @@ class DownloadRedirectTest(unittest.TestCase):
         self.assertEqual(body, BODY)
         self.assertEqual(self.api.seen, [])
         self.assertEqual(self.other.seen, [("/blob", None)])
+
+
+class RedirectOriginTest(unittest.TestCase):
+    CONTENT = "https://api.perplexity.ai/v1/responses/r1/files/f1/content"
+
+    def _keeps_key(self, newurl, old=CONTENT):
+        req = urllib.request.Request(old, headers={"Authorization": BEARER})
+        new = fcs._StripAuthOnCrossOrigin().redirect_request(
+            req, None, 302, "Found", {}, newurl
+        )
+        return new.has_header("Authorization")
+
+    def test_equivalent_origins_keep_key(self):
+        for old, newurl in (
+            (self.CONTENT, "https://api.perplexity.ai:443/blob"),
+            (self.CONTENT, "https://API.Perplexity.AI/blob"),
+            ("http://api.perplexity.ai:80/a", "http://api.perplexity.ai/b"),
+        ):
+            with self.subTest(newurl=newurl):
+                self.assertTrue(self._keeps_key(newurl, old))
+
+    def test_origin_changes_drop_key(self):
+        for newurl in (
+            "http://api.perplexity.ai/blob",  # https -> http downgrade
+            "http://api.perplexity.ai:443/blob",  # scheme change, same port
+            "https://api.perplexity.ai:8443/blob",
+            "https://api.perplexity.ai.evil.test/blob",
+            "https://api.perplexity.ai@evil.test/blob",  # host is evil.test
+            "https://evil.test@api.perplexity.ai/blob",  # any userinfo
+            "https://api.perplexity.ai:notaport/blob",
+        ):
+            with self.subTest(newurl=newurl):
+                self.assertFalse(self._keeps_key(newurl))
 
 
 if __name__ == "__main__":
