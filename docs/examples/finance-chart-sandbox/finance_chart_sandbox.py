@@ -179,6 +179,44 @@ def _request(
             return err.code, {"error": {"message": err.reason}}
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> Optional[Tuple[str, str, Optional[int]]]:
+    """Return ``(scheme, host, port)`` with the host lower-cased and a missing
+    port filled in from the scheme, so ``https://Host`` and ``https://host:443``
+    compare equal. ``None`` (never equal to an origin) when the URL has
+    userinfo, no host, or a port that does not parse.
+    """
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname or "@" in parts.netloc:
+        return None
+    if port is None:
+        port = _DEFAULT_PORTS.get(parts.scheme)
+    return parts.scheme, parts.hostname, port
+
+
+class _StripAuthOnCrossOrigin(urllib.request.HTTPRedirectHandler):
+    """Drop ``Authorization`` when a redirect leaves the current origin.
+
+    urllib copies the request headers onto the redirected request, so without
+    this a 3xx to another origin would hand the bearer key to that origin. The
+    check runs on every hop and a dropped header is never added back.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            old = _origin(req.full_url)
+            if old is None or old != _origin(new.full_url):
+                new.remove_header("Authorization")
+        return new
+
+
 def _download(base_url: str, key: str, url_or_path: str, timeout: int = 120) -> bytes:
     """GET a file's raw bytes from an absolute URL or a base-relative path.
 
@@ -186,7 +224,8 @@ def _download(base_url: str, key: str, url_or_path: str, timeout: int = 120) -> 
     (scheme and host) as the configured ``base_url`` -- the same origin every
     other request in this module already sends the key to. Other origins
     (e.g. pre-signed artifact URLs, or an http:// URL for an https base) are
-    fetched without credentials.
+    fetched without credentials, including when they are reached through a
+    redirect.
     """
     url = url_or_path if url_or_path.startswith("http") else base_url + url_or_path
     target, api = urlsplit(url), urlsplit(base_url)
@@ -194,7 +233,8 @@ def _download(base_url: str, key: str, url_or_path: str, timeout: int = 120) -> 
     if target.scheme == api.scheme and target.netloc == api.netloc:
         headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(_StripAuthOnCrossOrigin)
+    with opener.open(req, timeout=timeout) as resp:
         return resp.read()
 
 
